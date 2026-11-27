@@ -2454,6 +2454,7 @@ class Dataset:
         strict: bool = False,
         methods: Union[str, List[str]] = "kfold",
         logo_max_groups: int = 50,
+        spatial: Optional[Any] = None,
     ) -> "Dataset":
         """Create cross-validation splits for one or all labels.
 
@@ -2472,7 +2473,8 @@ class Dataset:
                   holdout (:meth:`create_spatial_holdout_split` with
                   ``method="cluster"``), taken per label from its holdout
                   rather than from the groupings table. "all" adds it for
-                  every label that has such a holdout.
+                  every label that has such a holdout. With ``spatial``
+                  given, labels under any other holdout get clusters too.
                 - None: Same as "random" (backward compatibility)
             random_state: Random seed for reproducibility
             force: If True, overwrite existing CV schemes
@@ -2489,6 +2491,14 @@ class Dataset:
             logo_max_groups: Skip a LOGO scheme whose grouping has more than
                 this many usable groups -- it would mean one CV iteration
                 each.
+            spatial: The ``split.holdout.spatial`` mapping (or
+                :class:`~microbiome_ml.wrangle.spatial.SpatialSettings`).
+                If given, a label without a cluster spatial holdout is
+                clustered from the sample coordinates with these settings
+                (the clusters a cluster holdout would make), so the
+                ``spatial_cluster`` scheme works under a bioproject or
+                random holdout too. None (default): clusters only come
+                from a cluster holdout.
 
         Returns:
             Self for chaining
@@ -2543,13 +2553,52 @@ class Dataset:
         # Spatial clusters are per label -- each label's labelled samples
         # were clustered on their own -- so they live on the label's
         # holdout, not in the groupings table.
-        from microbiome_ml.wrangle.spatial import CLUSTER_COLUMN
+        from microbiome_ml.wrangle import spatial as sp
 
-        cluster_labels: set[str] = set()
+        CLUSTER_COLUMN = sp.CLUSTER_COLUMN
+        clusters: Dict[str, pl.DataFrame] = {}
         for lbl in label_list:
             held = self.splits[lbl].holdout if lbl in self.splits else None
             if held is not None and CLUSTER_COLUMN in held.columns:
-                cluster_labels.add(lbl)
+                clusters[lbl] = held.select(["sample", CLUSTER_COLUMN])
+        if spatial is not None and len(clusters) < len(label_list):
+            # No cluster holdout for these labels: cluster their samples
+            # the way a cluster holdout would, so CV can still group by
+            # place.
+            if self.metadata is None:
+                raise ValueError(
+                    "Spatial CV clusters need metadata with sample "
+                    "coordinates"
+                )
+            settings = (
+                spatial
+                if isinstance(spatial, sp.SpatialSettings)
+                else sp.SpatialSettings.from_config(spatial)
+            )
+            coords = sp.coordinates(
+                self.metadata.metadata.collect(),
+                settings.lat_column,
+                settings.lon_column,
+            )
+            for lbl in label_list:
+                if lbl in clusters:
+                    continue
+                frame, info = sp.label_clusters(
+                    self.labels.select(["sample", lbl]), coords, settings
+                )
+                clusters[lbl] = frame
+                logger.info(
+                    "Spatial CV clusters for '%s': %d sample(s) with "
+                    "coordinates, %d cluster(s) at gap %s km (%s), "
+                    "largest %.1f%% of the samples",
+                    lbl,
+                    frame.height,
+                    info["n_clusters"],
+                    info["gap_km"],
+                    info["gap_source"],
+                    100 * (info["largest_cluster_share"] or 0.0),
+                )
+        cluster_labels = set(clusters)
         table_groupings = (
             [c for c in self.groupings.columns if c != "sample"]
             if self.groupings is not None
@@ -2566,8 +2615,8 @@ class Dataset:
             if missing:
                 raise ValueError(
                     f"grouping '{CLUSTER_COLUMN}' needs a cluster spatial "
-                    f"holdout (holdout token spatial_cluster) for every label; "
-                    f"none for {missing}"
+                    f"holdout (holdout token spatial_cluster) or `spatial` "
+                    f"settings for every label; none for {missing}"
                 )
             groupings_to_use = [(CLUSTER_COLUMN, CLUSTER_COLUMN)]
         elif grouping == "all":
@@ -2670,9 +2719,7 @@ class Dataset:
                 data = self.labels.select(["sample", lbl])
 
                 if from_holdout:
-                    holdout = self.splits[lbl].holdout
-                    assert holdout is not None  # in cluster_labels
-                    groups = holdout.select(["sample", CLUSTER_COLUMN])
+                    groups = clusters[lbl]
                     data = data.join(
                         groups, on="sample", how="left", coalesce=True
                     )

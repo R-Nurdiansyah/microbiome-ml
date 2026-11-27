@@ -320,9 +320,15 @@ split:
     #   random   -> only the ungrouped baseline
     #   <column> -> only that grouping (plus nothing else)
     #   spatial_cluster -> the holdout's own clusters as groups (needs a
-    #               cluster spatial holdout); folds are then gap_km apart
+    #               cluster spatial holdout, or spatial_cluster: true
+    #               below); folds are then gap_km apart
     # Building schemes is cheap; use cv.scheme below to limit what is trained.
     grouping: all
+    # true: under any holdout (bioproject, random, ...), cluster each
+    # label's samples by place with split.holdout.spatial (gap_km etc.),
+    # so the spatial_cluster scheme exists there too. A cluster holdout
+    # already brings its own clusters.
+    spatial_cluster: false
     random_state: 42
     # true = folds come from holdout-train only (keep this true; false leaks
     # the test samples into model selection).

@@ -148,7 +148,13 @@ def _split(settings, seed=42):
     data, coords = _clustered()
     sm = SplitManager("temp")
     report, vario = sp.spatial_holdout(
-        sm, data, coords, settings, test_size=0.2, random_state=seed, method="grid"
+        sm,
+        data,
+        coords,
+        settings,
+        test_size=0.2,
+        random_state=seed,
+        method="grid",
     )
     return sm.holdout, coords, report, vario
 
@@ -252,7 +258,9 @@ def _dataset():
 
 def test_dataset_writes_the_holdout_and_both_reports(tmp_path):
     ds = _dataset().create_spatial_holdout_split(
-        spatial={"cell_km": 300, "buffer_km": 150}, method="grid", output_dir=tmp_path
+        spatial={"cell_km": 300, "buffer_km": 150},
+        method="grid",
+        output_dir=tmp_path,
     )
     holdout = pl.read_csv(tmp_path / "temp" / "holdout.csv")
     assert set(holdout["split"]) == {"train", "test", "buffer"}
@@ -311,7 +319,9 @@ def test_the_map_counts_every_side(tmp_path):
     from microbiome_ml.visualise.visualisations import Visualiser
 
     ds = _dataset().create_spatial_holdout_split(
-        spatial={"cell_km": 300, "buffer_km": 150}, method="grid", output_dir=tmp_path
+        spatial={"cell_km": 300, "buffer_km": 150},
+        method="grid",
+        output_dir=tmp_path,
     )
     holdout = ds.splits["temp"].holdout
     stats = Visualiser(tmp_path / "maps").plot_holdout_map(
@@ -330,7 +340,9 @@ def test_maps_are_drawn_for_spatial_runs_unless_asked(tmp_path):
     import run_cv_to_final_eval as pipeline
 
     _dataset().create_spatial_holdout_split(
-        spatial={"cell_km": 300, "buffer_km": 150}, method="grid", output_dir=tmp_path
+        spatial={"cell_km": 300, "buffer_km": 150},
+        method="grid",
+        output_dir=tmp_path,
     )
     vis = {"enabled": True, "formats": ["png"]}
     pipeline.plot_holdout_maps(tmp_path, vis, tmp_path / "a", spatial=False)
@@ -642,3 +654,47 @@ def test_cluster_folds_need_a_cluster_holdout():
     # "all" without a cluster holdout simply has no cluster scheme
     ds.create_cv_folds(label="temp", grouping="all", use_holdout=True)
     assert "spatial_cluster" not in ds.splits["temp"].cv_schemes
+
+
+def test_spatial_settings_give_clusters_under_any_holdout():
+    # A holdout with no cluster column (the grid here, a bioproject holdout
+    # in a sweep): `spatial` clusters the label's samples for the CV.
+    data, coords = _archipelago()
+    ds = Dataset()
+    ds.add_labels(data)
+    ds.metadata = SimpleNamespace(metadata=coords.lazy())
+    ds.create_spatial_holdout_split(
+        spatial={"cell_km": 300, "buffer_km": 0}, method="grid"
+    )
+    assert "spatial_cluster" not in ds.splits["temp"].holdout.columns
+    settings = {"gap_km": 100, "max_cluster_share": 0.05}
+    ds.create_cv_folds(
+        label="temp",
+        grouping="spatial_cluster",
+        use_holdout=True,
+        force=True,
+        spatial=settings,
+    )
+    folds = ds.splits["temp"].cv_schemes["spatial_cluster"]
+    train = ds.splits["temp"].holdout.filter(pl.col("split") == "train")
+    assert set(folds["sample"]) == set(train["sample"])
+
+    clusters, info = sp.label_clusters(
+        data.select("sample", "temp"),
+        sp.coordinates(coords),
+        sp.SpatialSettings.from_config(settings),
+    )
+    assert info["gap_km"] == 100
+    per_cluster = (
+        folds.join(clusters, on="sample")
+        .group_by("spatial_cluster")
+        .agg(pl.col("fold").n_unique())
+    )
+    assert per_cluster["fold"].max() == 1  # a cluster never spans folds
+    assert folds["fold"].n_unique() == 5
+
+    # "all" with the settings adds the cluster scheme beside random
+    ds.create_cv_folds(
+        label="temp", grouping="all", use_holdout=True, spatial=settings
+    )
+    assert {"random", "spatial_cluster"} <= set(ds.splits["temp"].cv_schemes)

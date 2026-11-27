@@ -281,6 +281,14 @@ def step_split(args: argparse.Namespace) -> None:
         strict=bool(split_cv_cfg.get("strict", True)),
         methods=split_cv_cfg.get("methods", "kfold"),
         logo_max_groups=int(split_cv_cfg.get("logo_max_groups", 50)),
+        # split.cv.spatial_cluster: true clusters the samples by place
+        # (split.holdout.spatial settings) under any holdout, so the
+        # `spatial_cluster` scheme exists after a bioproject holdout too.
+        spatial=(
+            holdout_cfg.get("spatial") or {}
+            if split_cv_cfg.get("spatial_cluster", False)
+            else None
+        ),
     )
     dataset.save_cv_folds(out)
 

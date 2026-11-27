@@ -38,12 +38,12 @@ from microbiome_ml.train.results import (  # noqa: E402
     CV_Result,
     HoldoutEvaluation,
 )
+from microbiome_ml.train.trainer import ModelTrainer  # noqa: E402
 from microbiome_ml.transforms.labels import (  # noqa: E402
     apply_label_limits,
     estimator_name,
     transforms_for,
 )
-from microbiome_ml.train.trainer import ModelTrainer  # noqa: E402
 from microbiome_ml.utils.logging import setup_logging  # noqa: E402
 from microbiome_ml.visualise.visualisations import Visualiser  # noqa: E402
 from microbiome_ml.wrangle.dataset import (  # noqa: E402
@@ -332,12 +332,20 @@ def _validate_grouping_references(
                 "(a metadata column) or groupings.file (a CSV)."
             )
 
+    # spatial_cluster comes from the spatial clusters, not the groupings
+    # table (wrangle/spatial.py), so it is never a column here.
     _check(holdout_g, "split.holdout.grouping")
-    _check(cv_g, "split.cv.grouping", extra_ok=("all", "random"))
+    _check(
+        cv_g,
+        "split.cv.grouping",
+        extra_ok=("all", "random", "spatial_cluster"),
+    )
     if schemes is not None:
         scheme_list = schemes if isinstance(schemes, list) else [schemes]
         for s in scheme_list:
-            _check(s, "cv.scheme entry", extra_ok=("random",))
+            _check(
+                s, "cv.scheme entry", extra_ok=("random", "spatial_cluster")
+            )
 
 
 def _write_holdout_summary(
@@ -765,6 +773,11 @@ def run_from_dataset(
         strict=bool(split_cv_cfg.get("strict", True)),
         methods=split_cv_cfg.get("methods", "kfold"),
         logo_max_groups=int(split_cv_cfg.get("logo_max_groups", 50)),
+        spatial=(
+            holdout_cfg.get("spatial") or {}
+            if split_cv_cfg.get("spatial_cluster", False)
+            else None
+        ),
     )
     dataset.save_cv_folds(splits_out)
     LOGGER.info("Saved CV fold assignments to %s", splits_out)

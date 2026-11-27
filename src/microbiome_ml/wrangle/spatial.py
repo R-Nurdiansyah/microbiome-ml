@@ -554,6 +554,36 @@ def cluster_ids(
     return [names[i] for i in inverse.tolist()], info
 
 
+def label_clusters(
+    data: pl.DataFrame, coords: pl.DataFrame, settings: SpatialSettings
+) -> Tuple[pl.DataFrame, Dict[str, Any]]:
+    """{sample, spatial_cluster} for a label's samples, without a holdout.
+
+    The clusters a cluster holdout would make for the label: *data* is
+    {sample, <label>}, and its labelled samples with coordinates are
+    joined at the gap of *settings* (auto or fixed). Used to group CV
+    folds in space under any other holdout; samples without coordinates
+    are left out.
+    """
+    label = next(c for c in data.columns if c != "sample")
+    joined = (
+        data.select("sample", label)
+        .drop_nulls(subset=[label])
+        .join(coords, on="sample", how="inner")
+    )
+    groups, info = cluster_ids(
+        joined.get_column("lat").to_numpy(),
+        joined.get_column("lon").to_numpy(),
+        settings.gap_km,
+        max_cluster_share=settings.max_cluster_share,
+        max_oversize_share=settings.max_oversize_share,
+    )
+    frame = joined.select("sample").with_columns(
+        pl.Series(CLUSTER_COLUMN, groups, dtype=pl.Utf8)
+    )
+    return frame, info
+
+
 def pick_test_groups(
     sizes: Mapping[str, int],
     test_size: float,
