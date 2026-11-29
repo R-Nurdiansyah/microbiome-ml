@@ -14,8 +14,12 @@ For each pick:
    (`outputs.prepared_dir` in the combo's resolved_config.yaml), the saved
    holdout and CV-fold files, the label variant, and the feature recipe
    fitted on the holdout's training samples.
-3. Load the CV winner (best_models/<label>/<scheme>/models/*.pkl), set its
-   tuned parameters and clone it, as the holdout trainer does.
+3. Build the picked model: the picks table's model, with the tuned
+   parameters and feature columns its record in the run's
+   cv_results/results.ndjson holds, constructed and wrapped the way CV did.
+   The pick is the best mean R2 over all CV schemes, so it can differ from
+   the run's own winner for this one scheme (best_models/); that winner is
+   used only when no model is named (--combo-dir without --model).
 4. Calibrate: out-of-fold predictions on holdout-train with the scheme's own
    folds. Every training sample is predicted by a model that never saw its
    fold (its bioproject or site cluster, for a grouped scheme), so the
@@ -51,8 +55,11 @@ Outputs under --out. Each job writes its own folder; the top-level tables
 are rebuilt from every job folder after each job, so several runs into the
 same --out add up, and a rerun replaces only its own job's rows:
     summary.csv            one row per label x scheme x method x confidence:
-                           coverage, widths, q, holdout R2 / RMSE / MAE, and
-                           coverage and width per third of the label
+                           coverage, widths, q, holdout R2 / RMSE / MAE,
+                           coverage and width per third of the label, and
+                           how wide the interval is against the label's own
+                           spread (relative_width) and against a no-model
+                           interval around the mean (width_vs_baseline)
     coverage_by_group.csv  coverage and width per holdout test group
     status.tsv             one row per job folder: its latest status, and why
     run_log.jsonl          one line per run: inputs, options, commit, jobs
@@ -117,7 +124,10 @@ class Job:
     combo_dir: Path
     stage: str = ""
     combo: str = ""
-    model: str = ""  # as the picks table names it, kept for the record
+    # the picked model, as the picks table names it (rf, svm, xgb, ...);
+    # empty: the run's own CV winner (best_models/)
+    model: str = ""
+    params_text: str = ""  # the picks table's params column, to cross-check
 
     @property
     def holdout_dir(self) -> Path:
@@ -228,6 +238,7 @@ def jobs_from_picks(
                 stage=str(row["stage"]),
                 combo=str(row["combo"]),
                 model=str(row.get("model") or ""),
+                params_text=str(row.get("params") or ""),
             )
         )
     for label in sorted(seen_labels - {j.label for j in jobs}):
@@ -242,9 +253,11 @@ def job_from_dir(
     label: str,
     scheme: Optional[str] = None,
     holdout: Optional[str] = None,
+    model: Optional[str] = None,
 ) -> Job:
     """A job for one run named by hand. `holdout` defaults to the only
-    holdout_* folder; `scheme` to the one matching the holdout."""
+    holdout_* folder; `scheme` to the one matching the holdout; `model`
+    (rf, svm, xgb, ...) to the run's own CV winner."""
     combo_dir = Path(combo_dir)
     if holdout is None:
         found = sorted(
@@ -264,19 +277,21 @@ def job_from_dir(
         combo_dir=combo_dir,
         stage=combo_dir.parent.parent.name,
         combo=combo_dir.name,
+        model=model or "",
     )
 
 
 # ----------------------------------------------------------------------------
-# the CV winner
+# the model: the tally's pick, or the run's own CV winner
 # ----------------------------------------------------------------------------
 @dataclass
 class BestModel:
-    estimator: Any  # unfitted clone with the tuned parameters set
+    estimator: Any  # unfitted, with the tuned parameters set
     params: Dict[str, Any]
     feature_set: Optional[str]
     feature_names: Optional[List[str]]
     model_file: Path
+    source: str = "run_winner"  # or "pick"
 
 
 def load_best(best_dir: Union[str, Path]) -> BestModel:
@@ -321,6 +336,121 @@ def load_best(best_dir: Union[str, Path]) -> BestModel:
         feature_names=list(names) if names else None,
         model_file=models[0],
     )
+
+
+# The models whose own threads share one copy of the data; CV runs their
+# folds one after another and gives the threads to the model (cv.py).
+THREADED_MODELS = frozenset(
+    {"RandomForestRegressor", "ExtraTreesRegressor", "XGBRegressor"}
+)
+
+
+def params_text(params: Dict[str, Any]) -> str:
+    """Parameters as the picks table writes them: `k=v, ...` by key, or
+    `defaults`."""
+    if not params:
+        return "defaults"
+    return ", ".join(f"{k}={params[k]}" for k in sorted(params))
+
+
+def build_estimator(
+    model: str,
+    params: Dict[str, Any],
+    transform: Optional[str] = None,
+    n_jobs: Optional[int] = None,
+) -> Any:
+    """A fresh estimator built the way CrossValidator built it.
+
+    The same constructor and seed (cv._MODEL_CONSTRUCTORS), the tuned
+    parameters as CV recorded them (already in the estimator's own keys),
+    the model's threads where it has them, then the target-transform
+    wrapper for a label variant.
+    """
+    from microbiome_ml.train.cv import (
+        _MODEL_CONSTRUCTORS,
+        _resolve_model_alias,
+    )
+    from microbiome_ml.transforms.labels import wrap_target
+
+    estimator = _MODEL_CONSTRUCTORS[_resolve_model_alias(model)]()
+    if params:
+        estimator.set_params(**params)
+    if n_jobs and "n_jobs" in estimator.get_params():
+        estimator.set_params(n_jobs=n_jobs)
+    return wrap_target(estimator, transform)
+
+
+def load_pick(job: Job, n_jobs: Optional[int] = None) -> BestModel:
+    """The tally's picked model for *job*, rebuilt from the run's CV record.
+
+    The picked model need not be the run's own winner: the tally picks the
+    best mean pooled R2 over all CV schemes, while best_models/ holds each
+    scheme's best. cv_results/results.ndjson keeps every model the run
+    cross-validated, with its tuned parameters and feature columns, so the
+    pick is rebuilt from its record (models are not pickled there).
+    """
+    from microbiome_ml.train.cv import (
+        _MODEL_CONSTRUCTORS,
+        _resolve_model_alias,
+    )
+    from microbiome_ml.transforms.labels import (
+        estimator_name,
+        split_label_variant,
+    )
+
+    path = job.run_dir / "cv_results" / "results.ndjson"
+    records = [
+        json.loads(line)
+        for line in path.read_text().splitlines()
+        if line.strip()
+    ]
+    key = _resolve_model_alias(job.model)
+    wanted = estimator_name(_MODEL_CONSTRUCTORS[key]())
+    mine = [r for r in records if r.get("model") == wanted]
+    if not mine:
+        found = sorted({str(r.get("model")) for r in records})
+        raise ValueError(
+            f"{path}: no {wanted} record for the picked model "
+            f"{job.model!r}; it has {found}"
+        )
+    # one record per model after a grid search; with several (plain `run`
+    # over a list of settings) the best pooled R2 is the scheme's choice
+    record = max(
+        mine,
+        key=lambda r: (
+            r.get("pooled_validation_r2")
+            if r.get("pooled_validation_r2") is not None
+            else float("-inf")
+        ),
+    )
+    params = dict(record.get("best_params") or {})
+    if job.params_text and job.params_text != params_text(params):
+        LOGGER.warning(
+            "%s: picks table says params %r, the run's %s record has %r; "
+            "using the record",
+            job.tag,
+            job.params_text,
+            wanted,
+            params_text(params),
+        )
+    _, transform = split_label_variant(job.label)
+    names = record.get("feature_names")
+    return BestModel(
+        estimator=build_estimator(key, params, transform, n_jobs),
+        params=params,
+        feature_set=record.get("feature_set"),
+        feature_names=list(names) if names else None,
+        model_file=path,
+        source="pick",
+    )
+
+
+def load_model(job: Job, n_jobs: Optional[int] = None) -> BestModel:
+    """The picked model when the job names one, else the run's winner."""
+    if job.model:
+        return load_pick(job, n_jobs)
+    LOGGER.info("%s: no model named; using the run's CV winner", job.tag)
+    return load_best(job.best_dir)
 
 
 # ----------------------------------------------------------------------------
@@ -557,8 +687,15 @@ def fit_and_calibrate(
     if len(np.unique(folds)) < 2:
         raise ValueError("need at least two CV folds to calibrate")
     cv = PredefinedSplit(test_fold=folds)
+    from microbiome_ml.transforms.labels import estimator_name
+
+    # a threaded model (its n_jobs already set) runs the folds one after
+    # another, as CV does, so the data is held once; others in parallel
+    fold_jobs = (
+        None if estimator_name(estimator) in THREADED_MODELS else n_jobs
+    )
     oof = cross_val_predict(
-        clone(estimator), X_train, y_train, cv=cv, n_jobs=n_jobs
+        clone(estimator), X_train, y_train, cv=cv, n_jobs=fold_jobs
     )
     final = clone(estimator).fit(X_train, y_train)
     out: Dict[str, np.ndarray] = {
@@ -617,14 +754,69 @@ def interval_tables(
     return pd.concat(samples, ignore_index=True), pd.DataFrame(quantiles)
 
 
-def summary_table(
-    per_sample: pd.DataFrame, quantiles: pd.DataFrame, y_test: np.ndarray
+def baseline_table(
+    y_cal: np.ndarray, y_test: np.ndarray, levels: Sequence[float]
 ) -> pd.DataFrame:
-    """conformal.summarize, plus q and coverage per third of the label."""
+    """Per level: the spread of the true values and a no-model interval.
+
+    label_spread       width of the middle `confidence` share of the test
+                       values (the 5th to 95th percentile at 0.9)
+    baseline_width     the interval with no model: the calibration mean as
+                       every sample's prediction, its margin sized the
+                       same conformal way (absolute method)
+    baseline_coverage  that interval's coverage on the test samples
+    """
+    y_cal = np.asarray(y_cal, dtype=float)
+    y_test = np.asarray(y_test, dtype=float)
+    center = float(np.mean(y_cal))
+    cp = conformal.ConformalFromPredictions("absolute", levels[0], "mean")
+    cp.calibrate(y_cal, np.full(y_cal.size, center))
+    rows = []
+    for level in levels:
+        lower, upper = cp.interval(
+            np.full(y_test.size, center), confidence=level
+        )
+        lo, hi = np.quantile(y_test, [(1 - level) / 2, (1 + level) / 2])
+        rows.append(
+            {
+                "confidence": level,
+                "label_spread": float(hi - lo),
+                "baseline_width": float(upper[0] - lower[0]),
+                "baseline_coverage": float(
+                    np.mean((y_test >= lower) & (y_test <= upper))
+                ),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def summary_table(
+    per_sample: pd.DataFrame,
+    quantiles: pd.DataFrame,
+    y_test: np.ndarray,
+    y_cal: Optional[np.ndarray] = None,
+) -> pd.DataFrame:
+    """conformal.summarize, plus q and coverage per third of the label.
+
+    With *y_cal*, also the baseline_table columns and two ratios:
+    relative_width     mean_width / label_spread: 1 means the interval is
+                       as wide as the middle share of the true values
+    width_vs_baseline  mean_width / baseline_width: under 1, the model
+                       narrows the range the label's average alone gives
+    """
     table = conformal.summarize(
         per_sample, bin_by=y_test, n_bins=3, bin_name="y_bin"
     )
-    return table.merge(quantiles, on=["model", "method", "confidence"])
+    table = table.merge(quantiles, on=["model", "method", "confidence"])
+    if y_cal is None:
+        return table
+    levels = sorted(table["confidence"].unique())
+    table = table.merge(
+        baseline_table(y_cal, y_test, levels), on="confidence", how="left"
+    )
+    table["relative_width"] = table["mean_width"] / table["label_spread"]
+    table["width_vs_baseline"] = table["mean_width"] / table["baseline_width"]
+    return table
 
 
 def coverage_by_group(
@@ -670,11 +862,12 @@ def run_job(
     job_out.mkdir(parents=True, exist_ok=True)
     cfg = read_config(job.combo_dir)
     dataset_path = prepared_path(cfg, dataset_override)
-    best = load_best(job.best_dir)
+    best = load_model(job, n_jobs)
     LOGGER.info(
-        "%s: %s from %s, params %s",
+        "%s: %s (%s) from %s, params %s",
         job.tag,
         estimator_name(best.estimator),
+        best.source,
         best.model_file,
         best.params,
     )
@@ -711,6 +904,8 @@ def run_job(
         "holdout_grouping": job.holdout,
         "stage": job.stage,
         "combo": job.combo,
+        "model_source": best.source,
+        "picked_model": job.model,
         "feature_set": mats.feature_set,
         "n_features": mats.n_features,
         "n_folds": int(len(np.unique(mats.folds))),
@@ -748,7 +943,7 @@ def run_job(
         job_out / "per_sample.csv", index=False, float_format="%.6g"
     )
 
-    summary = summary_table(per_sample, quantiles, mats.y_test)
+    summary = summary_table(per_sample, quantiles, mats.y_test, mats.y_train)
     for i, (key, value) in enumerate(meta.items()):
         summary.insert(i, key, value)
     summary.to_csv(job_out / SUMMARY, index=False, float_format="%.6g")
@@ -862,6 +1057,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--scheme", help="with --combo-dir: the CV scheme")
     p.add_argument("--holdout", help="with --combo-dir: holdout folder token")
     p.add_argument(
+        "--model",
+        help="with --combo-dir: the model to use (rf, svm, xgb, ...); "
+        "default: the run's own CV winner",
+    )
+    p.add_argument(
         "--labels", nargs="+", help="with --picks: only these labels"
     )
     p.add_argument(
@@ -924,7 +1124,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
     else:
         jobs = [
-            job_from_dir(args.combo_dir, args.label, args.scheme, args.holdout)
+            job_from_dir(
+                args.combo_dir,
+                args.label,
+                args.scheme,
+                args.holdout,
+                args.model,
+            )
         ]
     if not jobs:
         LOGGER.error("no jobs to run")
