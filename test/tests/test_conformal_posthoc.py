@@ -330,15 +330,20 @@ def _fake_matrices():
     )
 
 
-def test_main_writes_every_table(tmp_path, monkeypatch):
+def _ready(tmp_path, monkeypatch):
+    """A sweep root whose ph and temp picks both have a config and a
+    winner; the dataset step returns synthetic matrices."""
     root, path = _picks(tmp_path)
-    combo = root / "hypertune" / "DS_bioproject" / "relabund_prev0"
-    (combo / "resolved_config.yaml").write_text(
-        "outputs:\n  prepared_dir: /not/used\n"
-    )
-    job = cph.jobs_from_picks(path, root, labels=["ph"])[0]
-    _best_dir(job.best_dir, Ridge(), {"alpha": 2.0})
-
+    for combo in (
+        root / "hypertune" / "DS_bioproject" / "relabund_prev0",
+        root / "baseline" / "DS_bioproject",
+    ):
+        (combo / "resolved_config.yaml").write_text(
+            "outputs:\n  prepared_dir: /not/used\n"
+        )
+    jobs = cph.jobs_from_picks(path, root, labels=["ph", "temp"])
+    for job in jobs:
+        _best_dir(job.best_dir, Ridge(), {"alpha": 2.0})
     seen = {}
 
     def fake_build(job, cfg, dataset_path, best, out_dir, group_col=None):
@@ -346,15 +351,18 @@ def test_main_writes_every_table(tmp_path, monkeypatch):
         return _fake_matrices()
 
     monkeypatch.setattr(cph, "build_matrices", fake_build)
-    out = tmp_path / "out"
-    code = cph.main(
+    return root, path, {j.label: j for j in jobs}, seen
+
+
+def _run(path, root, out, *labels):
+    return cph.main(
         [
             "--picks",
             str(path),
             "--stage-root",
             str(root),
             "--labels",
-            "ph",
+            *labels,
             "--confidence",
             "0.9",
             "0.8",
@@ -364,7 +372,12 @@ def test_main_writes_every_table(tmp_path, monkeypatch):
             str(out),
         ]
     )
-    assert code == 0
+
+
+def test_main_writes_every_table(tmp_path, monkeypatch):
+    root, path, _, seen = _ready(tmp_path, monkeypatch)
+    out = tmp_path / "out"
+    assert _run(path, root, out, "ph") == 0
     assert seen == {"dataset": Path("/not/used"), "alpha": 2.0}
     status = pd.read_csv(out / "status.tsv", sep="\t")
     assert status["status"].tolist() == ["ok"]
@@ -372,15 +385,71 @@ def test_main_writes_every_table(tmp_path, monkeypatch):
     assert len(summary) == 3 * 2
     assert set(summary["label"]) == {"ph"}
     assert set(summary["confidence"]) == {0.8, 0.9}
-    per = pd.read_csv(out / "ph" / "bioproject" / "per_sample.csv")
+    job_dir = out / "ph" / "bioproject"
+    per = pd.read_csv(job_dir / "per_sample.csv")
     assert {"sample_id", "bioproject", "lower", "upper", "covered"} <= set(
         per.columns
     )
-    assert (out / "ph" / "bioproject" / "oof_calibration.csv").exists()
+    for name in (
+        "oof_calibration.csv",
+        "status.json",
+        "summary.csv",
+        "coverage_by_group.csv",
+    ):
+        assert (job_dir / name).exists(), name
     by = pd.read_csv(out / "coverage_by_group.csv")
     assert set(by["group"]) == {"PRJ9", "PRJ10", "PRJ11"}
-    info = json.loads((out / "run_info.json").read_text())
-    assert info["n_ok"] == 1
+    log = (out / "run_log.jsonl").read_text().splitlines()
+    assert len(log) == 1 and json.loads(log[0])["n_ok"] == 1
+
+
+def test_runs_into_one_out_add_up(tmp_path, monkeypatch):
+    """A second run with another label keeps the first run's rows; a rerun
+    of a label replaces its rows rather than adding a second copy."""
+    root, path, _, _ = _ready(tmp_path, monkeypatch)
+    out = tmp_path / "out"
+    assert _run(path, root, out, "ph") == 0
+    assert _run(path, root, out, "temp") == 0
+    summary = pd.read_csv(out / "summary.csv")
+    assert summary["label"].value_counts().to_dict() == {
+        "ph": 6,
+        "temp@yeo_johnson": 6,
+    }
+    status = pd.read_csv(out / "status.tsv", sep="\t")
+    assert sorted(status["label"]) == ["ph", "temp@yeo_johnson"]
+    by = pd.read_csv(out / "coverage_by_group.csv")
+    assert set(by["label"]) == {"ph", "temp@yeo_johnson"}
+
+    assert _run(path, root, out, "ph") == 0
+    summary = pd.read_csv(out / "summary.csv")
+    assert summary["label"].value_counts().to_dict() == {
+        "ph": 6,
+        "temp@yeo_johnson": 6,
+    }
+    assert len(pd.read_csv(out / "status.tsv", sep="\t")) == 2
+    assert len((out / "run_log.jsonl").read_text().splitlines()) == 3
+
+
+def test_a_failed_rerun_takes_its_old_rows_out(tmp_path, monkeypatch):
+    root, path, jobs, _ = _ready(tmp_path, monkeypatch)
+    out = tmp_path / "out"
+    assert _run(path, root, out, "ph", "temp") == 0
+    (jobs["ph"].best_dir / "results.ndjson").unlink()
+    assert _run(path, root, out, "ph") == 1
+    status = pd.read_csv(out / "status.tsv", sep="\t").set_index("label")
+    assert status.loc["ph", "status"] == "error"
+    assert status.loc["temp@yeo_johnson", "status"] == "ok"
+    # ph's old summary is still in its folder, but not in the table
+    assert (out / "ph" / "bioproject" / "summary.csv").exists()
+    summary = pd.read_csv(out / "summary.csv")
+    assert set(summary["label"]) == {"temp@yeo_johnson"}
+
+
+def test_collate_on_an_empty_folder_writes_nothing(tmp_path):
+    (tmp_path / "summary.csv").write_text("stale\n")
+    assert cph.collate(tmp_path) == {"jobs": 0, "ok": 0}
+    assert not (tmp_path / "summary.csv").exists()
+    assert not (tmp_path / "status.tsv").exists()
 
 
 def test_a_failed_job_is_recorded_not_raised(tmp_path):
@@ -405,3 +474,6 @@ def test_a_failed_job_is_recorded_not_raised(tmp_path):
     status = pd.read_csv(out / "status.tsv", sep="\t")
     assert status.loc[0, "status"] == "error"
     assert "results.ndjson" in status.loc[0, "error"]
+    job_status = out / "temp@yeo_johnson" / "bioproject" / "status.json"
+    assert json.loads(job_status.read_text())["status"] == "error"
+    assert not (out / "summary.csv").exists()

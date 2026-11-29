@@ -47,16 +47,23 @@ Usage, on the HPC from this repository:
         --label comb_temperature --scheme bioproject \\
         --out ML_outputs_2/conformal/one_run
 
-Outputs under --out:
+Outputs under --out. Each job writes its own folder; the top-level tables
+are rebuilt from every job folder after each job, so several runs into the
+same --out add up, and a rerun replaces only its own job's rows:
     summary.csv            one row per label x scheme x method x confidence:
                            coverage, widths, q, holdout R2 / RMSE / MAE, and
                            coverage and width per third of the label
     coverage_by_group.csv  coverage and width per holdout test group
-    status.tsv             one row per job: ok or error, and why
-    run_info.json          inputs, options and this repository's commit
+    status.tsv             one row per job folder: its latest status, and why
+    run_log.jsonl          one line per run: inputs, options, commit, jobs
+    <label>/<scheme>/status.json            this job's latest status
+    <label>/<scheme>/summary.csv            this job's rows of summary.csv
+    <label>/<scheme>/coverage_by_group.csv  this job's rows of that table
     <label>/<scheme>/per_sample.csv         the interval of every test sample
     <label>/<scheme>/oof_calibration.csv    out-of-fold predictions on train
     <label>/<scheme>/feature_selection.tsv  the recipe's per-taxon report
+A job whose latest run failed stays in status.tsv but is kept out of the
+other two tables.
 """
 
 from __future__ import annotations
@@ -659,7 +666,7 @@ def run_job(
     """Rebuild, calibrate, test and write one job; (summary, by-group)."""
     from microbiome_ml.transforms.labels import estimator_name
 
-    job_out = out_root / job.label / job.scheme
+    job_out = job_out_dir(out_root, job)
     job_out.mkdir(parents=True, exist_ok=True)
     cfg = read_config(job.combo_dir)
     dataset_path = prepared_path(cfg, dataset_override)
@@ -744,13 +751,77 @@ def run_job(
     summary = summary_table(per_sample, quantiles, mats.y_test)
     for i, (key, value) in enumerate(meta.items()):
         summary.insert(i, key, value)
+    summary.to_csv(job_out / SUMMARY, index=False, float_format="%.6g")
     by_group = None
     if mats.test_groups is not None:
         by_group = coverage_by_group(per_sample, mats.test_groups)
         by_group.insert(0, "group_col", mats.group_col)
         for i, key in enumerate(("label", "scheme", "holdout_grouping")):
             by_group.insert(i, key, meta[key])
+        by_group.to_csv(job_out / BY_GROUP, index=False, float_format="%.6g")
+    else:
+        # a rerun without groups must not leave an old table to collate
+        (job_out / BY_GROUP).unlink(missing_ok=True)
     return summary, by_group
+
+
+# ----------------------------------------------------------------------------
+# tables across runs
+# ----------------------------------------------------------------------------
+SUMMARY = "summary.csv"
+BY_GROUP = "coverage_by_group.csv"
+STATUS_JSON = "status.json"
+STATUS_TSV = "status.tsv"
+RUN_LOG = "run_log.jsonl"
+
+
+def job_out_dir(out_root: Path, job: Job) -> Path:
+    """<out>/<label>/<scheme>: everything one job writes."""
+    return Path(out_root) / job.label / job.scheme
+
+
+def collate(out_root: Union[str, Path]) -> Dict[str, int]:
+    """Rebuild the top-level tables from every job folder under *out_root*.
+
+    Each job keeps its own status.json, summary.csv and
+    coverage_by_group.csv in <label>/<scheme>/, so separate runs into the
+    same --out add up: a rerun replaces only its own job's rows. A job
+    whose latest status is not ok is listed in status.tsv but kept out of
+    the other two tables, even if an older run left its files behind.
+    The top-level files are derived, so they are rewritten every time, and
+    removed when no job folder contributes to them.
+    """
+    out_root = Path(out_root)
+    status, summaries, groups = [], [], []
+    for path in sorted(out_root.glob(f"*/*/{STATUS_JSON}")):
+        row = json.loads(path.read_text())
+        status.append(row)
+        if row.get("status") != "ok":
+            continue
+        for name, bucket in ((SUMMARY, summaries), (BY_GROUP, groups)):
+            table = path.parent / name
+            if table.exists():
+                bucket.append(pd.read_csv(table))
+
+    def write(name: str, frames: List[pd.DataFrame], **kw: Any) -> None:
+        target = out_root / name
+        if frames:
+            pd.concat(frames, ignore_index=True).to_csv(target, **kw)
+        else:
+            target.unlink(missing_ok=True)
+
+    write(
+        STATUS_TSV,
+        [pd.DataFrame(status)] if status else [],
+        sep="\t",
+        index=False,
+    )
+    write(SUMMARY, summaries, index=False, float_format="%.6g")
+    write(BY_GROUP, groups, index=False, float_format="%.6g")
+    return {
+        "jobs": len(status),
+        "ok": sum(r.get("status") == "ok" for r in status),
+    }
 
 
 # ----------------------------------------------------------------------------
@@ -861,7 +932,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     LOGGER.info("%d job(s): %s", len(jobs), ", ".join(j.tag for j in jobs))
 
     levels = sorted(set(args.confidence))
-    summaries, groups, status = [], [], []
+    started = time.strftime("%Y-%m-%dT%H:%M:%S")
+    status = []
     for job in jobs:
         t0 = time.time()
         row = {
@@ -875,7 +947,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "error": "",
         }
         try:
-            summary, by_group = run_job(
+            run_job(
                 job,
                 out_root,
                 args.methods,
@@ -886,9 +958,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 n_jobs=args.n_jobs,
                 seed=args.seed,
             )
-            summaries.append(summary)
-            if by_group is not None:
-                groups.append(by_group)
         except Exception as exc:  # noqa: BLE001 - one failed job, not all
             LOGGER.exception("%s failed", job.tag)
             row["status"], row["error"] = (
@@ -896,35 +965,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"{type(exc).__name__}: {exc}",
             )
         row["seconds"] = round(time.time() - t0, 1)
+        row["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         status.append(row)
-        # written after every job, so a long run leaves usable tables
-        pd.DataFrame(status).to_csv(
-            out_root / "status.tsv", sep="\t", index=False
-        )
-        if summaries:
-            pd.concat(summaries, ignore_index=True).to_csv(
-                out_root / "summary.csv", index=False, float_format="%.6g"
-            )
-        if groups:
-            pd.concat(groups, ignore_index=True).to_csv(
-                out_root / "coverage_by_group.csv",
-                index=False,
-                float_format="%.6g",
-            )
+        job_out = job_out_dir(out_root, job)
+        job_out.mkdir(parents=True, exist_ok=True)
+        (job_out / STATUS_JSON).write_text(json.dumps(row, indent=2))
+        # after every job, so a long run leaves usable tables
+        collate(out_root)
 
-    info = {
-        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    n_ok = sum(r["status"] == "ok" for r in status)
+    entry = {
+        "started": started,
+        "finished": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "commit": _commit(),
         "args": {k: v for k, v in vars(args).items()},
-        "jobs": [r["label"] + "/" + r["scheme"] for r in status],
-        "n_ok": sum(r["status"] == "ok" for r in status),
+        "jobs": [f"{r['label']}/{r['scheme']}: {r['status']}" for r in status],
+        "n_ok": n_ok,
     }
-    (out_root / "run_info.json").write_text(
-        json.dumps(info, indent=2, default=str)
-    )
-    n_ok = info["n_ok"]
+    # one line per run, appended: earlier runs into this --out stay listed
+    with (out_root / RUN_LOG).open("a") as fh:
+        fh.write(json.dumps(entry, default=str) + "\n")
     LOGGER.info(
-        "done: %d of %d job(s) ok; outputs in %s", n_ok, len(jobs), out_root
+        "done: %d of %d job(s) ok this run; the tables in %s cover every "
+        "job folder there",
+        n_ok,
+        len(jobs),
+        out_root,
     )
     return 0 if n_ok else 1
 
